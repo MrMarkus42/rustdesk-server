@@ -1,0 +1,8 @@
+title = "rustdesk-server"
+[extend]
+useDefault = true
+
+# Beispielschlüssel aus der übernommenen Dokumentation und ein Test-Token
+[[allowlists]]
+description = "Dokumentation und Tests des Originals"
+paths = ['''^(docs/)?README[^/]*\.md$''', '''^tests/jwt_tests\.rs$''']

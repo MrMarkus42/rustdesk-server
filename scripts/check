@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Freigabe-Prüfungen: laufen vor jedem Release. Jeder Fehler bricht ab.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+step() { printf '\n== %s\n' "$*"; }
+
+step "Secret-Scan (gitleaks, ganze Historie)"
+gitleaks git --no-banner --redact=100 -c .gitleaks.toml .
+
+step "Build und Tests"
+cargo build --locked
+cargo test --locked
+
+step "Schwachstellen (cargo audit; bewertete Ausnahmen in .cargo/audit.toml)"
+cargo audit
+
+step "Statische Analyse (clippy, nur Korrektheitsfehler)"
+if cargo clippy --version >/dev/null 2>&1; then
+  cargo clippy --locked --bins -- -A clippy::all -D clippy::correctness
+else
+  echo "clippy fehlt: rustup component add clippy"; exit 1
+fi
+echo; echo "Alle Prüfungen bestanden."

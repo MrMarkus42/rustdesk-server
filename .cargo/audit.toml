@@ -1,0 +1,19 @@
+# Bewertete Meldungen, Begründung in SECURITY.md. Neue Meldungen lassen scripts/check scheitern.
+[advisories]
+ignore = [
+  "RUSTSEC-2026-0387", # crypto-bigint
+  "RUSTSEC-2026-0620", # curve25519-dalek
+  "RUSTSEC-2022-0090", # libsqlite3-sys
+  "RUSTSEC-2026-0459", # libsqlite3-sys
+  "RUSTSEC-2026-0194", # quick-xml
+  "RUSTSEC-2026-0195", # quick-xml
+  "RUSTSEC-2023-0018", # remove_dir_all
+  "RUSTSEC-2025-0009", # ring 0.16
+  "RUSTSEC-2024-0336", # rustls 0.20
+  "RUSTSEC-2026-0349", # rustls 0.20
+  "RUSTSEC-2026-0650", # serde_json
+  "RUSTSEC-2024-0363", # sqlx
+  "RUSTSEC-2025-0040", # users
+  "RUSTSEC-2023-0052", # webpki 0.22
+  "RUSTSEC-2026-0381", # webpki-roots 0.22
+]
