@@ -9,7 +9,7 @@ use hbb_common::{
     futures::future::join_all,
     futures_util::{
         sink::SinkExt,
-        stream::{SplitSink, StreamExt},
+        stream::{SplitSink, Stream, StreamExt},
     },
     log,
     protobuf::{Message as _, MessageField},
@@ -76,25 +76,61 @@ enum Sink {
 }
 
 impl Sink {
+    fn decrypt(&mut self, bytes: &mut BytesMut) -> Result<(), Error> {
+        let encrypt = match self {
+            Sink::Wss(s) => s.encrypt.as_mut(),
+            Sink::Tss(s) => s.encrypt.as_mut(),
+        };
+        encrypt.map_or(Ok(()), |key| key.dec(bytes))
+    }
+
     async fn send(&mut self, msg: &RendezvousMessage) {
-        if let Ok(mut bytes) = msg.write_to_bytes() {
-            match self {
-                // Sink::TcpStream(mut s) => allow_err!(s.send(Bytes::from(bytes)).await),
-                // Sink::Ws(mut s) => allow_err!(s.send(tungstenite::Message::Binary(bytes)).await),
-                Sink::Wss(s) => {
-                    if let Some(key) = s.encrypt.as_mut() {
-                        bytes = key.enc(&bytes);
-                    }
-                    allow_err!(s.sink.send(tungstenite::Message::Binary(bytes.into())).await)
-                }
-                Sink::Tss(s) => {
-                    if let Some(key) = s.encrypt.as_mut() {
-                        bytes = key.enc(&bytes);
-                    }
-                    allow_err!(s.sink.send(Bytes::from(bytes)).await)
-                }
-            }
+        allow_err!(self.try_send(msg).await);
+    }
+
+    async fn try_send(&mut self, msg: &RendezvousMessage) -> ResultType<()> {
+        let mut bytes = msg.write_to_bytes()?;
+        let encrypt = match self {
+            Sink::Wss(s) => s.encrypt.as_mut(),
+            Sink::Tss(s) => s.encrypt.as_mut(),
+        };
+        if let Some(key) = encrypt {
+            bytes = key.enc(&bytes);
         }
+        self.send_raw(bytes.into()).await
+    }
+
+    async fn send_raw(&mut self, bytes: Bytes) -> ResultType<()> {
+        match self {
+            Sink::Wss(s) => s.sink.send(tungstenite::Message::Binary(bytes)).await?,
+            Sink::Tss(s) => s.sink.send(bytes).await?,
+        }
+        Ok(())
+    }
+}
+
+// A device registered over TCP or WebSocket. It only registers once per connection and then
+// waits, so hbbs has to keep the connection, and the registration, alive.
+struct StreamDevice {
+    id: Mutex<String>,
+    sink: Mutex<Sink>,
+}
+
+impl StreamDevice {
+    async fn send(&self, msg: &RendezvousMessage) -> ResultType<()> {
+        timeout(STREAM_SEND_TIMEOUT, async {
+            self.sink.lock().await.try_send(msg).await
+        })
+        .await?
+    }
+
+    // Clients answer an empty message with an empty one (rendezvous_mediator.rs, start_tcp).
+    // It is never encrypted: Encrypt::dec passes it through without counting it.
+    async fn send_heartbeat(&self) -> ResultType<()> {
+        timeout(STREAM_SEND_TIMEOUT, async {
+            self.sink.lock().await.send_raw(Bytes::new()).await
+        })
+        .await?
     }
 }
 type Sender = mpsc::UnboundedSender<Data>;
@@ -104,8 +140,12 @@ type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
 static MUST_LOGIN: AtomicBool = AtomicBool::new(false);
-// Longer than a client's 90 s keep-alive limit, see handle_listener_inner.
-const REGISTERED_WS_IDLE_TIMEOUT: u64 = 120_000;
+const STREAM_IDLE_TIMEOUT: u64 = 30_000;
+// As often as clients register over UDP. Must stay well below REG_TIMEOUT.
+const HEARTBEAT_INTERVAL: u64 = 15_000;
+// A registered device is dropped after this many intervals without any message.
+const HEARTBEAT_MAX_SILENT: usize = 3;
+const STREAM_SEND_TIMEOUT: u64 = 5_000;
 const MAX_RELAY_UUID_LEN: usize = 128;
 
 // The peer sends this uuid to whatever relay_server names, so keep control bytes out of it.
@@ -206,7 +246,7 @@ pub struct RendezvousServer {
     relay_servers0: Arc<RelayServers>,
     rendezvous_servers: Arc<Vec<String>>,
     inner: Arc<Inner>,
-    ws_map: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
+    stream_devices: Arc<Mutex<HashMap<SocketAddr, Arc<StreamDevice>>>>,
 }
 
 enum LoopFailure {
@@ -273,7 +313,7 @@ impl RendezvousServer {
                 secure_tcp_pk_b,
                 secure_tcp_sk_b,
             }),
-            ws_map: Arc::new(Mutex::new(HashMap::new())),
+            stream_devices: Arc::new(Mutex::new(HashMap::new())),
         };
         log::info!("mask: {:?}", rs.inner.mask);
         log::info!("local-ip: {:?}", rs.inner.local_ip);
@@ -414,7 +454,16 @@ impl RendezvousServer {
                 }
                 Some(data) = rx.recv() => {
                     match data {
-                        Data::Msg(msg, addr) => { allow_err!(socket.send(msg.as_ref(), addr).await); }
+                        Data::Msg(msg, addr) => {
+                            if let Some(device) = self.stream_device(addr).await {
+                                // Do not let a slow device hold up this loop.
+                                tokio::spawn(async move {
+                                    allow_err!(device.send(&msg).await);
+                                });
+                            } else {
+                                allow_err!(socket.send(msg.as_ref(), addr).await);
+                            }
+                        }
                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
                         Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
                     }
@@ -699,33 +748,38 @@ impl RendezvousServer {
                     Self::send_to_sink(sink, msg_out).await;
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
-                    let response = self.handle_register_pk(rk, addr, ws).await;
-                    match response {
-                        Err(err) => {
-                            let mut msg_out = RendezvousMessage::new();
-                            msg_out.set_register_pk_response(RegisterPkResponse {
-                                result: err.into(),
-                                ..Default::default()
-                            });
-                            Self::send_to_sink(sink, msg_out).await;
-                            return false;
-                        }
-                        Ok(res) => {
-                            let mut msg_out = RendezvousMessage::new();
-                            msg_out.set_register_pk_response(RegisterPkResponse {
-                                result: res.into(),
-                                ..Default::default()
-                            });
-                            Self::send_to_sink(sink, msg_out).await;
-                            if ws {
-                                // for ws, we can only get addr when register_pk
-                                if let Some(sink) = sink.take() {
-                                    self.ws_map.lock().await.insert(try_into_v4(addr), sink);
-                                }
-                            }
-                            return true;
+                    let id = rk.id.clone();
+                    let response = self.handle_register_pk(rk, addr, true).await;
+                    let registered = response.is_ok();
+                    let result = match response {
+                        Ok(res) | Err(res) => res,
+                    };
+                    let mut msg_out = RendezvousMessage::new();
+                    msg_out.set_register_pk_response(RegisterPkResponse {
+                        result: result.into(),
+                        ..Default::default()
+                    });
+                    if sink.is_some() {
+                        Self::send_to_sink(sink, msg_out).await;
+                    } else if let Some(device) = self.stream_device(addr).await {
+                        // Registered again on the same connection, possibly with a new id.
+                        allow_err!(device.send(&msg_out).await);
+                        if registered {
+                            *device.id.lock().await = id.clone();
                         }
                     }
+                    if registered {
+                        if let Some(sink) = sink.take() {
+                            self.stream_devices.lock().await.insert(
+                                try_into_v4(addr),
+                                Arc::new(StreamDevice {
+                                    id: Mutex::new(id),
+                                    sink: Mutex::new(sink),
+                                }),
+                            );
+                        }
+                    }
+                    return registered;
                 }
                 Some(rendezvous_message::Union::KeyExchange(ex)) => {
                     log::trace!("KeyExchange {:?} <- bytes: {:?}", addr, hex::encode(&bytes));
@@ -806,7 +860,7 @@ impl RendezvousServer {
         &mut self,
         rk: RegisterPk,
         addr: SocketAddr,
-        ws: bool,
+        stream: bool,
     ) -> Result<register_pk_response::Result, register_pk_response::Result> {
         if rk.uuid.is_empty() || rk.pk.is_empty() {
             return Err(INVALID_ID_FORMAT);
@@ -887,7 +941,7 @@ impl RendezvousServer {
                 );
             }
         }
-        if changed || ws {
+        if changed || stream {
             // update peer info，解决tcp过程中不更新在线时间的问题
             self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
         }
@@ -1187,16 +1241,50 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
         if let Some(addr) = to_addr {
-            let mut sink = self.ws_map.lock().await.remove(&try_into_v4(addr));
-            if let Some(s) = sink.as_mut() {
-                s.send(&msg).await;
-            } else {
-                self.tx.send(Data::Msg(msg.into(), addr))?;
-            }
+            self.tx.send(Data::Msg(msg.into(), addr))?;
         } else {
             self.send_to_tcp_sync(msg, addr).await?;
         }
         Ok(())
+    }
+
+    async fn stream_device(&self, addr: SocketAddr) -> Option<Arc<StreamDevice>> {
+        self.stream_devices
+            .lock()
+            .await
+            .get(&try_into_v4(addr))
+            .cloned()
+    }
+
+    // The device answered a heartbeat, so it counts as just registered, unless it has
+    // registered from another address in the meantime.
+    async fn refresh_stream_device(&self, device: &StreamDevice, addr: SocketAddr) {
+        let id = device.id.lock().await.clone();
+        if let Some(peer) = self.pm.get_in_memory(&id).await {
+            let mut peer = peer.write().await;
+            if peer.socket_addr == addr {
+                peer.last_reg_time = Instant::now();
+            }
+        }
+    }
+
+    // The next message of a connection, None once it is closed or silent for too long.
+    async fn next_stream_message<S: Stream + Unpin>(
+        stream: &mut S,
+        device: Option<&StreamDevice>,
+    ) -> Option<S::Item> {
+        let Some(device) = device else {
+            return timeout(STREAM_IDLE_TIMEOUT, stream.next()).await.ok()?;
+        };
+        for silent in 1..=HEARTBEAT_MAX_SILENT {
+            if let Ok(item) = timeout(HEARTBEAT_INTERVAL, stream.next()).await {
+                return item;
+            }
+            if silent < HEARTBEAT_MAX_SILENT && device.send_heartbeat().await.is_err() {
+                break;
+            }
+        }
+        None
     }
 
     #[inline]
@@ -1506,6 +1594,7 @@ impl RendezvousServer {
         ws: bool,
     ) -> ResultType<()> {
         let mut sink;
+        let mut device: Option<Arc<StreamDevice>> = None;
         if ws {
             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
             let callback = |req: &Request, response: Response| {
@@ -1545,18 +1634,18 @@ impl RendezvousServer {
                 sink: a,
                 encrypt: None,
             }));
-            let mut idle_timeout = 30_000;
-            while let Ok(Some(Ok(msg))) = timeout(idle_timeout, b.next()).await {
+            while let Some(Ok(msg)) = Self::next_stream_message(&mut b, device.as_deref()).await {
                 if let tungstenite::Message::Binary(bytes) = msg {
+                    if let (true, Some(device)) = (bytes.is_empty(), device.as_ref()) {
+                        self.refresh_stream_device(device, addr).await;
+                        continue;
+                    }
                     if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
                         break;
                     }
                 }
-                // After RegisterPk the device only waits here for punch holes and sends nothing.
-                // RustDesk clients reconnect after 90 s without a message (keep_alive * 1.5), so
-                // leave the closing to them, as before, instead of dropping the device after 30 s.
-                if sink.is_none() && self.ws_map.lock().await.contains_key(&try_into_v4(addr)) {
-                    idle_timeout = REGISTERED_WS_IDLE_TIMEOUT;
+                if device.is_none() && sink.is_none() {
+                    device = self.stream_device(addr).await;
                 }
             }
         } else {
@@ -1571,28 +1660,47 @@ impl RendezvousServer {
             if !key.is_empty() {
                 self.key_exchange_phase1(addr, &mut sink).await;
             }
-            while let Ok(Some(Ok(mut bytes))) = timeout(30_000, b.next()).await {
+            while let Some(Ok(mut bytes)) =
+                Self::next_stream_message(&mut b, device.as_deref()).await
+            {
                 // log::debug!("receive tcp data from {:?} {:?}", addr, bytes);
-                if let Some(Sink::Tss(s)) = sink.as_mut() {
-                    if let Some(key) = s.encrypt.as_mut() {
-                        if let Err(err) = key.dec(&mut bytes) {
-                            log::error!("dec tcp data from {:?} err: {:?}", addr, err);
-                            break;
-                        }
-                    }
+                if let (true, Some(device)) = (bytes.is_empty(), device.as_ref()) {
+                    self.refresh_stream_device(device, addr).await;
+                    continue;
+                }
+                // After RegisterPk the sink, and the key with it, belongs to the device.
+                let decrypted = if let Some(sink) = sink.as_mut() {
+                    sink.decrypt(&mut bytes)
+                } else if let Some(device) = device.as_ref() {
+                    device.sink.lock().await.decrypt(&mut bytes)
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = decrypted {
+                    log::error!("dec tcp data from {:?} err: {:?}", addr, err);
+                    break;
                 }
                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
                     break;
+                }
+                if device.is_none() && sink.is_none() {
+                    device = self.stream_device(addr).await;
                 }
             }
         }
         if sink.is_none() {
             self.tcp_punch.lock().await.remove(&try_into_v4(addr));
-            // A WebSocket RegisterPk parks its sink in ws_map; drop it with the connection,
-            // otherwise every re-registration keeps a closed socket open forever.
-            // (addr carries the connection's own port, also behind a proxy, see #725.)
-            if ws {
-                self.ws_map.lock().await.remove(&try_into_v4(addr));
+        }
+        // RegisterPk parks the sink in stream_devices; drop it with the connection, otherwise
+        // every re-registration keeps a closed socket open forever.
+        // (addr carries the connection's own port, also behind a proxy, see #725.)
+        if let Some(device) = device {
+            let mut devices = self.stream_devices.lock().await;
+            if devices
+                .get(&try_into_v4(addr))
+                .map_or(false, |x| Arc::ptr_eq(x, &device))
+            {
+                devices.remove(&try_into_v4(addr));
             }
         }
         log::debug!("Tcp connection from {:?} closed", addr);

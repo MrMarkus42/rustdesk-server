@@ -11,6 +11,11 @@ Bitte keine Einzelheiten in ein öffentliches Issue schreiben. Ein kurzes Issue 
 
 ## Prüfprotokoll
 
+### 1.1.17-8 (in Arbeit, Stand 2026-12-20)
+`scripts/check` bestanden, keine neuen Schwachstellen-Meldungen gegenüber der Bewertung unter 1.1.17-7. Dazu Erreichbarkeitstest über 100 Sekunden (WebSocket und verschlüsseltes TCP: durchgehend online, alle Verbindungs- und Relay-Anfragen zugestellt, stumme Geräte und kaputte Daten werden getrennt, keine offenen Verbindungen übrig) und der Test auf nicht freigegebene WebSocket-Verbindungen. Die Vorversion fällt beim Erreichbarkeitstest durch.
+
+Offen: Test mit echten Clients.
+
 ### 1.1.17-7 (2026-12-15)
 `scripts/check`: Secret-Scan, Build, Tests, `cargo audit`, clippy (Korrektheit). Dazu Test auf nicht freigegebene WebSocket-Verbindungen, Proben mit kaputten Anfragen, Browser-Test des Web-Clients, Durchsicht aller übernommenen Änderungen.
 
