@@ -2,7 +2,7 @@
 
 Basis: rustdesk/rustdesk-server, Server-Anteile für die API aus lejianwen/rustdesk-server. Versionen: `<Original>-<eigener Build>`.
 
-## 1.1.17-8 (in Arbeit)
+## 1.1.17-8
 - Geräte, die über WebSocket oder TCP angemeldet sind, bleiben dauerhaft erreichbar. Der Server schickt ihnen alle 15 Sekunden eine leere Nachricht und wertet die Antwort als Lebenszeichen. Vorher galten sie nach 30 Sekunden als offline, bis der Client nach 90 Sekunden neu verband. Reine TCP-Geräte waren nach den ersten 30 Sekunden gar nicht mehr erreichbar. Die Clients bringen die Antwort schon mit und müssen nicht geändert werden.
 - Mehrere Verbindungsversuche hintereinander kommen an. Vorher verlor der Server nach dem ersten den Weg zum Gerät. Auch Relay-Anfragen erreichen diese Geräte jetzt.
 - Antwortet ein Gerät 45 Sekunden lang nicht, wird seine Verbindung geschlossen (vorher 120 Sekunden).

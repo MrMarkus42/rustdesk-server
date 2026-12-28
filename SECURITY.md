@@ -11,10 +11,10 @@ Bitte keine Einzelheiten in ein öffentliches Issue schreiben. Ein kurzes Issue 
 
 ## Prüfprotokoll
 
-### 1.1.17-8 (in Arbeit, Stand 2026-12-20)
+### 1.1.17-8 (2026-12-28)
 `scripts/check` bestanden, keine neuen Schwachstellen-Meldungen gegenüber der Bewertung unter 1.1.17-7. Dazu Erreichbarkeitstest über 100 Sekunden (WebSocket und verschlüsseltes TCP: durchgehend online, alle Verbindungs- und Relay-Anfragen zugestellt, stumme Geräte und kaputte Daten werden getrennt, keine offenen Verbindungen übrig) und der Test auf nicht freigegebene WebSocket-Verbindungen. Die Vorversion fällt beim Erreichbarkeitstest durch.
 
-Offen: Test mit echten Clients.
+Web-Client im Browser geprüft (Bild, Maus, Tasten, Chat). Am 2026-12-28 vor der Freigabe erneut: Secret-Scan ohne Funde, `cargo audit` ohne unbewertete Meldungen. Der Server aus dem fertigen amd64-Image besteht den Erreichbarkeitstest und den Test auf nicht freigegebene Verbindungen. Freigegeben wurde derselbe Commit wie im Test-Image `1.1.17-8-rc1`.
 
 ### 1.1.17-7 (2026-12-15)
 `scripts/check`: Secret-Scan, Build, Tests, `cargo audit`, clippy (Korrektheit). Dazu Test auf nicht freigegebene WebSocket-Verbindungen, Proben mit kaputten Anfragen, Browser-Test des Web-Clients, Durchsicht aller übernommenen Änderungen.
